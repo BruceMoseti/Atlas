@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BruceMoseti/Atlas/internal/logging"
@@ -101,6 +102,12 @@ func (e *execution) abandonClass() state.FailureClass {
 	return e.abandonAs
 }
 
+type workerRegistration struct {
+	generation         int64
+	heartbeatInterval  time.Duration
+	leaseRenewInterval time.Duration
+}
+
 // Worker is the agent. One Worker owns one connection to the scheduler and runs
 // three concurrent loops: heartbeat, acquire, and lease renewal.
 //
@@ -111,9 +118,8 @@ type Worker struct {
 	client pb.WorkerServiceClient
 	log    *slog.Logger
 
-	generation         int64
-	heartbeatInterval  time.Duration
-	leaseRenewInterval time.Duration
+	registrationMu sync.Mutex
+	registration   atomic.Pointer[workerRegistration]
 
 	mu     sync.Mutex
 	active map[string]*execution
@@ -137,7 +143,7 @@ func New(client pb.WorkerServiceClient, cfg Config) (*Worker, error) {
 // Run registers and then serves until ctx is canceled. It returns once every
 // in-flight execution has been torn down.
 func (w *Worker) Run(ctx context.Context) error {
-	if err := w.register(ctx); err != nil {
+	if err := w.register(ctx, w.registration.Load()); err != nil {
 		return err
 	}
 
@@ -155,7 +161,16 @@ func (w *Worker) Run(ctx context.Context) error {
 	return nil
 }
 
-func (w *Worker) register(ctx context.Context) error {
+func (w *Worker) register(ctx context.Context, previous *workerRegistration) error {
+	w.registrationMu.Lock()
+	defer w.registrationMu.Unlock()
+
+	// Both loops can see a rejection for the same registration. Compare the
+	// local snapshot: a scheduler with a new database can reuse a generation.
+	if w.registration.Load() != previous {
+		return nil
+	}
+
 	res, err := w.client.RegisterWorker(ctx, &pb.RegisterWorkerRequest{
 		WorkerId: w.cfg.WorkerID,
 		Hostname: w.cfg.Hostname,
@@ -170,28 +185,31 @@ func (w *Worker) register(ctx context.Context) error {
 		return fmt.Errorf("worker: register: %w", err)
 	}
 
-	w.generation = res.Generation
-	w.heartbeatInterval = time.Duration(res.HeartbeatIntervalMillis) * time.Millisecond
-	w.leaseRenewInterval = time.Duration(res.LeaseRenewIntervalMillis) * time.Millisecond
-	if w.heartbeatInterval <= 0 {
-		w.heartbeatInterval = 2 * time.Second
+	reg := &workerRegistration{
+		generation:         res.Generation,
+		heartbeatInterval:  time.Duration(res.HeartbeatIntervalMillis) * time.Millisecond,
+		leaseRenewInterval: time.Duration(res.LeaseRenewIntervalMillis) * time.Millisecond,
 	}
-	if w.leaseRenewInterval <= 0 {
-		w.leaseRenewInterval = 3 * time.Second
+	if reg.heartbeatInterval <= 0 {
+		reg.heartbeatInterval = 2 * time.Second
 	}
+	if reg.leaseRenewInterval <= 0 {
+		reg.leaseRenewInterval = 3 * time.Second
+	}
+	w.registration.Store(reg)
 
 	w.log.Info("worker_registered",
-		"generation", w.generation,
+		"generation", reg.generation,
 		"executor", w.cfg.Executor.Name(),
 		"cpu_millis", w.cfg.Capacity.CPUMillis,
 		"memory_bytes", w.cfg.Capacity.MemoryBytes,
-		"heartbeat_ms", w.heartbeatInterval.Milliseconds(),
-		"lease_renew_ms", w.leaseRenewInterval.Milliseconds())
+		"heartbeat_ms", reg.heartbeatInterval.Milliseconds(),
+		"lease_renew_ms", reg.leaseRenewInterval.Milliseconds())
 	return nil
 }
 
 func (w *Worker) heartbeatLoop(ctx context.Context) {
-	ticker := time.NewTicker(w.heartbeatInterval)
+	ticker := time.NewTicker(w.registration.Load().heartbeatInterval)
 	defer ticker.Stop()
 
 	for {
@@ -204,9 +222,10 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 			continue
 		}
 
+		reg := w.registration.Load()
 		res, err := w.client.Heartbeat(ctx, &pb.HeartbeatRequest{
 			WorkerId:         w.cfg.WorkerID,
-			Generation:       w.generation,
+			Generation:       reg.generation,
 			ActiveAttemptIds: w.activeAttemptIDs(),
 		})
 		if err != nil {
@@ -217,7 +236,7 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 		}
 		if res.MustReregister {
 			w.log.Warn("heartbeat_rejected", "reason", "scheduler does not recognize this worker")
-			if err := w.register(ctx); err != nil && ctx.Err() == nil {
+			if err := w.register(ctx, reg); err != nil && ctx.Err() == nil {
 				w.log.Error("reregistration_failed", "error", err)
 			}
 			continue
@@ -236,9 +255,10 @@ func (w *Worker) acquireLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		reg := w.registration.Load()
 		res, err := w.client.AcquireJob(ctx, &pb.AcquireJobRequest{
 			WorkerId:   w.cfg.WorkerID,
-			Generation: w.generation,
+			Generation: reg.generation,
 			WaitMillis: w.cfg.AcquireWait.Milliseconds(),
 		})
 		if err != nil {
@@ -249,7 +269,7 @@ func (w *Worker) acquireLoop(ctx context.Context) {
 				// The scheduler lost us, or we are running on stale
 				// credentials. Registering again is the only way forward.
 				w.log.Warn("acquire_rejected", "error", err)
-				if rerr := w.register(ctx); rerr != nil && ctx.Err() == nil {
+				if rerr := w.register(ctx, reg); rerr != nil && ctx.Err() == nil {
 					w.log.Error("reregistration_failed", "error", rerr)
 					sleep(ctx, time.Second)
 				}
@@ -269,7 +289,7 @@ func (w *Worker) acquireLoop(ctx context.Context) {
 // assignments, which is the intended behaviour: an unreachable worker must not hold
 // capacity indefinitely.
 func (w *Worker) renewLoop(ctx context.Context) {
-	ticker := time.NewTicker(w.leaseRenewInterval)
+	ticker := time.NewTicker(w.registration.Load().leaseRenewInterval)
 	defer ticker.Stop()
 
 	for {

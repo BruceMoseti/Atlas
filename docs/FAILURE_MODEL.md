@@ -111,6 +111,14 @@ work:
 - A worker declared `DEAD` that comes back re-registers, which reclaims anything it
   still believes it holds.
 
+The heartbeat and job-polling loops share re-registration. Each RPC remembers the
+worker registration it used. The first loop to recover publishes a new local
+registration snapshot; a later rejection for the old snapshot does not register
+again. Comparing snapshots, not just generation numbers, also handles a scheduler
+with a fresh database. This prevents overlapping replies from reclaiming newly
+assigned work; it does not change at-least-once execution or make a lost
+registration acknowledgement safe to replay.
+
 The mitigation available to a workload is the one Atlas provides the tools for:
 `ATLAS_JOB_ID` is stable across retries and makes a natural idempotency key for
 whatever the workload writes.

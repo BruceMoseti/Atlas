@@ -48,7 +48,7 @@ database after every test run, and gated in CI under randomized `SIGKILL`,
 | **Scheduler decisions in 21 µs at 10,000 workers** | ~47,000 placements/sec on one core; measured across 10 → 10,000 machines, 200,000 decisions per data point |
 | **Flat queue pops at 100,000 queued jobs** | 159 ns at depth 100, 166 ns at depth 100,000 — a bucketed-deque design that a heap cannot match under priority aging |
 | **Counts its own duplicate executions** | 16 observed in the flagship campaign, published rather than hidden, because that is what at-least-once honestly means |
-| **Verified, not asserted** | 107 tests — 81 unit, 26 integration against real gRPC/SQLite/worker processes — plus an invariant checker with its own failure tests. All race-clean in CI. |
+| **Verified, not asserted** | 108 tests — 82 unit, 26 integration against real gRPC/SQLite/worker processes — plus an invariant checker with its own failure tests. All race-clean in CI. |
 
 ---
 
@@ -886,7 +886,7 @@ The test strategy maps to what each layer can actually prove.
 
 | Layer | Tests | Command | What it establishes |
 | --- | --- | --- | --- |
-| Unit — core packages | 68 | `make test` | Every state-machine edge exhaustively; queue orderings and aging; fit and each policy; backoff bounds and jitter; store transactionality and rollback; executor exit-code classification and process-group kill |
+| Unit — core packages | 69 | `make test` | State machines, queue and placement policies, store transactionality, executor behavior, and concurrent worker recovery |
 | ├ of which, invariant checker | 11 | `go test ./internal/invariants/...` | Each invariant, against a database constructed to violate exactly that one |
 | Unit — simulator model | 11 | `go test ./simulator/...` | Determinism under a seed, job conservation, no oversubscription in the model, failure path wired up |
 | Unit — CLI argument handling | 2 | `go test ./cmd/...` | Flag reordering, so `atlas cancel JOB --reason x` cannot silently drop the reason |
@@ -894,7 +894,7 @@ The test strategy maps to what each layer can actually prove.
 | Chaos | — | `make chaos` | Randomized `SIGKILL`/`SIGSTOP`/restarts against real processes; exits non-zero on any invariant violation |
 | Benchmarks | 3 | `make bench` | Placement decision cost and queue operations |
 
-**107 tests total**, all race-clean in CI.
+**108 tests total**, all race-clean in CI.
 
 ```bash
 make test-race          # everything above, race detector clean (~25s)
@@ -902,7 +902,7 @@ make test-integration   # real processes (~42s with -race)
 make chaos              # short fault-injection campaign (~60s)
 ```
 
-Two things worth calling out:
+Three things worth calling out:
 
 **The invariant checker has its own failure tests.** `internal/invariants` builds
 databases containing each specific violation — a resurrected terminal state, an
@@ -914,6 +914,12 @@ catch an invalid one.
 oversubscription inside the model, and that the failure path is actually wired up.
 A simulator with a bug produces convincing wrong numbers, which is worse than
 producing none.
+
+**Worker recovery has a regression test for overlapping RPCs.** The
+[test](internal/worker/worker_test.go) delays a heartbeat's rejection until the
+job poller has already re-registered. Both loops resume after one recovery,
+even if the scheduler reuses the same generation number. A second registration
+could reclaim work just assigned by the first one.
 
 ### Edge cases covered
 
